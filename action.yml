@@ -1,5 +1,5 @@
 name: 'Security & AI Code Review'
-description: 'Automated secret scanning with Gitleaks and AI-powered PR code review via OpenRouter'
+description: 'Automated secret scanning with Gitleaks, dependency vulnerability check with OSV-Scanner, and AI-powered PR code review via OpenRouter'
 author: 'Your Organization or Name'
 
 # -------------------------------------------------------------------
@@ -25,6 +25,14 @@ inputs:
     required: false
     default: ''
 
+  dependency-check:
+    description: >-
+      OSV-Scanner dependency check for known vulnerabilities (CVEs) in lockfiles:
+      package-lock.json, yarn.lock, pnpm-lock.yaml, composer.lock.
+      'warn' reports findings without failing the job, 'block' fails the job, 'off' skips the check.
+    required: false
+    default: 'warn'
+
 # -------------------------------------------------------------------
 # Execution Engine: Defines how the action runs
 # -------------------------------------------------------------------
@@ -38,13 +46,43 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
         GITLEAKS_LICENSE: ${{ inputs.gitleaks-license }}
 
-    # Step 2: Prepare Node.js runtime for the review script
+    # Step 2: Check third-party libraries for known vulnerabilities (npm, yarn, pnpm, composer).
+    # The result is recorded here and enforced in the last step, so the AI review still runs.
+    - name: Dependency Check (OSV-Scanner)
+      id: osv
+      if: inputs.dependency-check != 'off'
+      shell: bash
+      env:
+        MODE: ${{ inputs.dependency-check }}
+      run: |
+        set +e
+        docker run --rm -v "$GITHUB_WORKSPACE":/src ghcr.io/google/osv-scanner:v2.7.1 scan source -r /src
+        code=$?
+        set -e
+        case "$code" in
+          0)   echo "No known vulnerabilities found." ;;
+          128) echo "No lockfile found (package-lock.json, yarn.lock, pnpm-lock.yaml, composer.lock). Dependency check skipped." ;;
+          1)   if [ "$MODE" = "block" ]; then
+                 echo "::error title=Dependency check::Libraries with known vulnerabilities found. See the OSV-Scanner table above."
+                 echo "blocked=true" >> "$GITHUB_OUTPUT"
+               else
+                 echo "::warning title=Dependency check::Libraries with known vulnerabilities found. See the OSV-Scanner table above."
+               fi ;;
+          *)   if [ "$MODE" = "block" ]; then
+                 echo "::error title=Dependency check::OSV-Scanner failed with exit code $code."
+                 echo "blocked=true" >> "$GITHUB_OUTPUT"
+               else
+                 echo "::warning title=Dependency check::OSV-Scanner failed with exit code $code."
+               fi ;;
+        esac
+
+    # Step 3: Prepare Node.js runtime for the review script
     - name: Set up Node.js
       uses: actions/setup-node@v4
       with:
         node-version: 18
 
-    # Step 3: Fetch target base branch and trigger AI review script
+    # Step 4: Fetch target base branch and trigger AI review script
     - name: Run AI Review
       shell: bash # Required for composite action run steps
       env:
@@ -56,3 +94,11 @@ runs:
 
         # ${{ github.action_path }} points to the directory where this action files are located
         node "${{ github.action_path }}/ai-review.mjs" "origin/${{ inputs.base-ref }}"
+
+    # Step 5: Fail the job if the dependency check found vulnerabilities in 'block' mode
+    - name: Enforce Dependency Check
+      if: steps.osv.outputs.blocked == 'true'
+      shell: bash
+      run: |
+        echo "Dependency check failed in 'block' mode. Update the libraries listed by OSV-Scanner."
+        exit 1
