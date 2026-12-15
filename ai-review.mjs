@@ -10,7 +10,7 @@ import { pathToFileURL } from 'url';
 const DEFAULT_MODEL = 'deepseek/deepseek-chat';
 const DEFAULT_MAX_CHARS = 40000; // Token guard: limit the diff sent to the model to control API costs
 const DEFAULT_RETRIES = 3; // Total attempts for rate limits (429), server errors (5xx), timeouts and network errors
-const REQUEST_TIMEOUT_MS = 120000;
+const REQUEST_TIMEOUT_MS = 180000; // Per attempt, including reading the answer. Override: AI_REVIEW_TIMEOUT_SECONDS
 
 // Whole files that are never sent to the model: lockfiles (checked by the dependency check instead),
 // binaries, fonts, images, minified bundles and source maps.
@@ -164,11 +164,21 @@ export function buildUserMessage(pack) {
 }
 
 /** Call OpenRouter, retrying rate limits, server errors, timeouts, network errors and empty answers. */
-export async function requestReview({ apiKey, model, userMessage, retries = DEFAULT_RETRIES, fetchImpl = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)), log = console.log }) {
+export async function requestReview({ apiKey, model, userMessage, retries = DEFAULT_RETRIES, fetchImpl = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)), log = console.log, timeoutMs = REQUEST_TIMEOUT_MS }) {
   let lastError;
   for (let attempt = 1; attempt <= retries; attempt++) {
+    // One deadline for the whole attempt, including reading the answer: a server that sends headers
+    // and then stalls must not hang the job.
+    const controller = new AbortController();
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error(`no complete answer within ${Math.round(timeoutMs / 1000)}s`));
+      }, timeoutMs);
+    });
     try {
-      const response = await fetchImpl('https://openrouter.ai/api/v1/chat/completions', {
+      const response = await Promise.race([deadline, fetchImpl('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -184,8 +194,8 @@ export async function requestReview({ apiKey, model, userMessage, retries = DEFA
             { role: 'user', content: userMessage },
           ],
         }),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+        signal: controller.signal,
+      })]);
 
       if (!response.ok) {
         const retryable = response.status === 429 || response.status >= 500;
@@ -201,7 +211,7 @@ export async function requestReview({ apiKey, model, userMessage, retries = DEFA
         continue;
       }
 
-      const data = await response.json();
+      const data = await Promise.race([deadline, response.json()]);
       if (data.error) throw Object.assign(new Error(`OpenRouter error: ${data.error.message || JSON.stringify(data.error)}`), { final: true });
       const reviewText = data.choices?.[0]?.message?.content || '';
       if (!reviewText.trim()) {
@@ -220,6 +230,9 @@ export async function requestReview({ apiKey, model, userMessage, retries = DEFA
         log(`⚠️ Request failed: ${error.message}. Retrying (attempt ${attempt + 1} of ${retries})...`);
         await sleep(10000 * attempt);
       }
+    } finally {
+      clearTimeout(timer);
+      deadline.catch(() => {}); // the deadline may reject after the attempt ended
     }
   }
   throw lastError;
@@ -277,6 +290,7 @@ async function main() {
   const model = process.env.OPENROUTER_MODEL || DEFAULT_MODEL;
   const maxChars = Number(process.env.AI_REVIEW_MAX_CHARS) || DEFAULT_MAX_CHARS;
   const retries = Number(process.env.AI_REVIEW_RETRIES) || DEFAULT_RETRIES;
+  const timeoutMs = (Number(process.env.AI_REVIEW_TIMEOUT_SECONDS) || REQUEST_TIMEOUT_MS / 1000) * 1000;
   reportState.model = model;
   writeReport({ startedAt: new Date().toISOString() });
 
@@ -329,7 +343,7 @@ async function main() {
   console.log(`🤖 Requesting code review from OpenRouter (${model}) for ${pack.included.length + (pack.cutFile ? 1 : 0)} file(s)...`);
   let reviewText;
   try {
-    reviewText = await requestReview({ apiKey, model, userMessage: buildUserMessage(pack), retries });
+    reviewText = await requestReview({ apiKey, model, userMessage: buildUserMessage(pack), retries, timeoutMs });
   } catch (error) {
     handleReviewError(`Could not get a review from OpenRouter: ${error.message}.`);
   }

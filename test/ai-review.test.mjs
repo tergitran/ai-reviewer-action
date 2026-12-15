@@ -98,3 +98,16 @@ test('findings are parsed into file, line, category and message', async () => {
   assert.equal(findings[1].line, null);
   assert.deepEqual(findings[2], { file: null, line: null, category: null, message: 'Missing rate limit on login' });
 });
+
+test('an answer that starts but never finishes is cut off by the deadline and retried', async () => {
+  const { requestReview } = await import('../ai-review.mjs');
+  let calls = 0;
+  const stalled = async () => { calls++; return { ok: true, status: 200, json: () => new Promise(() => {}) }; };
+  const started = Date.now();
+  await assert.rejects(
+    requestReview({ apiKey: 'k', model: 'm', userMessage: 'x', retries: 2, fetchImpl: stalled, sleep: async () => {}, log: () => {}, timeoutMs: 50 }),
+    /no complete answer within/,
+  );
+  assert.equal(calls, 2);
+  assert.ok(Date.now() - started < 2000);
+});
