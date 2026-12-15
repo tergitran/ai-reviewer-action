@@ -85,3 +85,16 @@ test('an empty answer is retried and then fails', async () => {
     /empty/,
   );
 });
+
+test('findings are parsed into file, line, category and message', async () => {
+  const { parseFindings } = await import('../ai-review.mjs');
+  const findings = parseFindings([
+    '- src/db.js:12 - [SQL injection] user input concatenated into a query',
+    '* **app/Http/Controllers/UserController.php** - [Access control] no ownership check',
+    '- Missing rate limit on login',
+  ].join('\n'));
+  assert.deepEqual(findings[0], { file: 'src/db.js', line: 12, category: 'SQL injection', message: 'user input concatenated into a query' });
+  assert.equal(findings[1].file, 'app/Http/Controllers/UserController.php');
+  assert.equal(findings[1].line, null);
+  assert.deepEqual(findings[2], { file: null, line: null, category: null, message: 'Missing rate limit on login' });
+});

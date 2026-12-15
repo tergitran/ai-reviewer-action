@@ -1,5 +1,5 @@
 name: 'Security & AI Code Review'
-description: 'Automated secret scanning with Gitleaks, dependency vulnerability check with OSV-Scanner, and AI-powered PR code review via OpenRouter'
+description: 'Secret scanning (Gitleaks), dependency vulnerability check (OSV-Scanner), API route inventory, AI-powered PR code review via OpenRouter, and a JSON security report'
 author: 'Your Organization or Name'
 
 # -------------------------------------------------------------------
@@ -40,40 +40,82 @@ inputs:
     required: false
     default: 'fail'
 
+  api-inventory:
+    description: >-
+      List the API routes declared in the code (Express, Next.js, Laravel, plain Node.js http) and the routes
+      added or removed by this change. Static scan: the code is not run. 'true' or 'false'.
+    required: false
+    default: 'true'
+
+  report:
+    description: >-
+      Write security-report.json (date, time, repository, commit and the result of every check) and upload it
+      as a workflow artifact. Secret values are never included. 'true' or 'false'.
+    required: false
+    default: 'true'
+
+  report-retention-days:
+    description: 'Days to keep the uploaded security report artifact (1-90, limited by the repository setting)'
+    required: false
+    default: '90'
+
+# -------------------------------------------------------------------
+# Action Outputs
+# -------------------------------------------------------------------
+outputs:
+  result:
+    description: "Overall result from the security report: 'pass', 'warn' or 'fail'"
+    value: ${{ steps.report.outputs.result }}
+  report-path:
+    description: 'Path to security-report.json on the runner (empty when report is false)'
+    value: ${{ steps.report.outputs.path }}
+
 # -------------------------------------------------------------------
 # Execution Engine: Defines how the action runs
 # -------------------------------------------------------------------
 runs:
   using: 'composite' # Composite action bundles multiple steps without Docker overhead
   steps:
-    # Step 1: Scan for leaked credentials and API tokens
+    # Step 1: Node.js runtime for the review, inventory and report scripts
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 18
+
+    # Step 2: Scan for leaked credentials and API tokens (--redact: secret values are never printed)
     - name: Gitleaks Scan
+      id: gitleaks
       uses: gitleaks/gitleaks-action@v2
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITLEAKS_LICENSE: ${{ inputs.gitleaks-license }}
 
-    # Step 2: Check third-party libraries for known vulnerabilities (npm, yarn, pnpm, composer).
-    # The result is recorded here and enforced in the last step, so the AI review still runs.
+    # Step 3: Check third-party libraries for known vulnerabilities (npm, yarn, pnpm, composer).
+    # Runs even when Gitleaks fails, so the report is complete. The result is enforced in the last step.
     - name: Dependency Check (OSV-Scanner)
       id: osv
-      if: inputs.dependency-check != 'off'
+      if: ${{ !cancelled() && inputs.dependency-check != 'off' }}
       shell: bash
       env:
         MODE: ${{ inputs.dependency-check }}
       run: |
+        out="$RUNNER_TEMP/security-report"
+        mkdir -p "$out"
         set +e
-        docker run --rm -v "$GITHUB_WORKSPACE":/src ghcr.io/google/osv-scanner:v2.7.1 scan source -r /src
+        docker run --rm -v "$GITHUB_WORKSPACE":/src:ro -v "$out":/out ghcr.io/google/osv-scanner:v2.7.1 \
+          scan source -r --format json --output-file /out/osv.json /src
         code=$?
         set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         case "$code" in
           0)   echo "No known vulnerabilities found." ;;
           128) echo "No lockfile found (package-lock.json, yarn.lock, pnpm-lock.yaml, composer.lock). Dependency check skipped." ;;
-          1)   if [ "$MODE" = "block" ]; then
-                 echo "::error title=Dependency check::Libraries with known vulnerabilities found. See the OSV-Scanner table above."
+          1)   node "${{ github.action_path }}/security-report.mjs" --osv-table "$out/osv.json"
+               if [ "$MODE" = "block" ]; then
+                 echo "::error title=Dependency check::Libraries with known vulnerabilities found. See the table in the job log."
                  echo "blocked=true" >> "$GITHUB_OUTPUT"
                else
-                 echo "::warning title=Dependency check::Libraries with known vulnerabilities found. See the OSV-Scanner table above."
+                 echo "::warning title=Dependency check::Libraries with known vulnerabilities found. See the table in the job log."
                fi ;;
           *)   if [ "$MODE" = "block" ]; then
                  echo "::error title=Dependency check::OSV-Scanner failed with exit code $code."
@@ -83,29 +125,74 @@ runs:
                fi ;;
         esac
 
-    # Step 3: Prepare Node.js runtime for the review script
-    - name: Set up Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: 18
+    # Step 4: List API routes in the code and the routes this change adds or removes (OWASP API9). Never fails the job.
+    - name: API Inventory
+      id: inventory
+      if: ${{ !cancelled() && inputs.api-inventory == 'true' }}
+      shell: bash
+      env:
+        BASE_REF: ${{ inputs.base-ref }}
+      run: |
+        out="$RUNNER_TEMP/security-report"
+        mkdir -p "$out"
+        if [ -n "$BASE_REF" ] && git fetch --no-tags --quiet origin "$BASE_REF"; then
+          node "${{ github.action_path }}/api-inventory.mjs" --base "origin/$BASE_REF" --out "$out/api-inventory.json" "$GITHUB_WORKSPACE"
+        else
+          node "${{ github.action_path }}/api-inventory.mjs" --out "$out/api-inventory.json" "$GITHUB_WORKSPACE"
+        fi
 
-    # Step 4: Fetch target base branch and trigger AI review script
+    # Step 5: Fetch target base branch and trigger AI review script.
+    # Skipped when Gitleaks fails, so a leaked secret is not sent to the AI provider.
     - name: Run AI Review
+      id: ai
+      if: ${{ !cancelled() && steps.gitleaks.outcome == 'success' }}
       shell: bash # Required for composite action run steps
       env:
         OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
         OPENROUTER_MODEL: ${{ inputs.openrouter-model }}
         AI_REVIEW_ON_ERROR: ${{ inputs.on-error }}
       run: |
+        export AI_REVIEW_REPORT="$RUNNER_TEMP/security-report/ai-review.json"
         # Fetch the base branch from remote to enable git diff comparison
         git fetch origin ${{ inputs.base-ref }}:${{ inputs.base-ref }}
 
         # ${{ github.action_path }} points to the directory where this action files are located
         node "${{ github.action_path }}/ai-review.mjs" "origin/${{ inputs.base-ref }}"
 
-    # Step 5: Fail the job if the dependency check found vulnerabilities in 'block' mode
+    # Step 6: Combine all results into security-report.json and a summary on the job page
+    - name: Security Report
+      id: report
+      if: ${{ always() && inputs.report == 'true' }}
+      shell: bash
+      env:
+        GITLEAKS_OUTCOME: ${{ steps.gitleaks.outcome }}
+        OSV_MODE: ${{ inputs.dependency-check }}
+        OSV_EXIT_CODE: ${{ steps.osv.outputs.exit-code }}
+        AI_OUTCOME: ${{ steps.ai.outcome }}
+        INVENTORY_ENABLED: ${{ inputs.api-inventory }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        export REPORT_DIR="$RUNNER_TEMP/security-report"
+        export GITLEAKS_SARIF="$GITHUB_WORKSPACE/results.sarif"
+        node "${{ github.action_path }}/security-report.mjs"
+        if [ -f "$REPORT_DIR/security-report.json" ]; then
+          echo "path=$REPORT_DIR/security-report.json" >> "$GITHUB_OUTPUT"
+          echo "result=$(node -e 'console.log(require(process.argv[1]).result)' "$REPORT_DIR/security-report.json")" >> "$GITHUB_OUTPUT"
+        fi
+
+    # Step 7: Keep the report as a workflow artifact (visible only to people with access to the repository)
+    - name: Upload Security Report
+      if: ${{ always() && inputs.report == 'true' && steps.report.outputs.path != '' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: security-report-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+        path: ${{ runner.temp }}/security-report/
+        retention-days: ${{ inputs.report-retention-days }}
+        if-no-files-found: ignore
+
+    # Step 8: Fail the job if the dependency check found vulnerabilities in 'block' mode
     - name: Enforce Dependency Check
-      if: steps.osv.outputs.blocked == 'true'
+      if: ${{ !cancelled() && steps.osv.outputs.blocked == 'true' }}
       shell: bash
       run: |
         echo "Dependency check failed in 'block' mode. Update the libraries listed by OSV-Scanner."

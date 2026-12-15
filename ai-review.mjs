@@ -42,6 +42,8 @@ Block the change only for real, critical problems. Check for:
 - Missing limits on login attempts or on expensive operations
 - Business logic flaws, such as trusting prices or quantities sent by the client
 - Dangerous CI changes, such as pull_request_target with untrusted code or unpinned third-party actions
+- Security logging failures: audit logging removed from login, permission or role changes, payments or data deletion; user input written to logs without removing line breaks (log injection)
+- Mishandled errors that fail open: a catch or error branch that grants access, skips a security check or marks a payment as paid; errors in security or money code silently ignored; balance or payment updates in several steps without a transaction, so an error leaves partial changes
 
 Rules:
 - Lines starting with "+" are added and lines starting with "-" are removed. Removing a security control (authentication, authorization, CSRF protection, validation, escaping, rate limiting) is a violation.
@@ -49,7 +51,9 @@ Rules:
 - Report only problems you can see in the diff. Do not guess about code that is not shown.
 
 Answer format:
-- If there is a critical problem, the first line must be exactly "VIOLATIONS_FOUND:", followed by short bullet points naming the file and the problem.
+- If there is a critical problem, the first line must be exactly "VIOLATIONS_FOUND:", followed by one bullet per problem in this form:
+  - path/to/file:line - [Category] short description
+  Use the line number from the new file when you can see it; otherwise leave out ":line".
 - Otherwise answer exactly "ALL_CLEAR".`;
 
 // -------------------------------------------------------------------
@@ -112,6 +116,41 @@ export function parseVerdict(reviewText) {
   if (/VIOLATIONS_FOUND/i.test(plain)) return 'violations';
   if (/\bALL_CLEAR\b/i.test(plain)) return 'clear';
   return 'unknown';
+}
+
+/**
+ * Turn the model's bullet list into structured findings for the JSON report.
+ * Expected form: "- path/to/file:12 - [Category] description". Bullets in another form are kept as text.
+ */
+export function parseFindings(reviewText) {
+  const findings = [];
+  for (const raw of (reviewText || '').split(/\r?\n/)) {
+    const bullet = raw.trim().match(/^([-•*]|\d+[.)])\s+(.*)$/);
+    if (!bullet) continue;
+    const item = bullet[2].replace(/[*`]/g, '').trim();
+    if (!item) continue;
+    const m = item.match(/^(\S+?)(?::(\d+)(?:-\d+)?)?\s+[-–—:]\s+(?:\[([^\]]+)\]\s*)?(.+)$/);
+    if (m && /[./]/.test(m[1])) {
+      findings.push({ file: m[1], line: m[2] ? Number(m[2]) : null, category: m[3] || null, message: m[4].trim() });
+    } else {
+      const c = item.match(/^\[([^\]]+)\]\s*(.+)$/);
+      findings.push({ file: null, line: null, category: c ? c[1] : null, message: c ? c[2] : item });
+    }
+  }
+  return findings;
+}
+
+/** Merge fields into the JSON report file named by AI_REVIEW_REPORT (no-op when it is not set). */
+export function writeReport(fields, reportPath = process.env.AI_REVIEW_REPORT) {
+  if (!reportPath) return;
+  try {
+    let current = {};
+    if (fs.existsSync(reportPath)) current = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+    fs.writeFileSync(reportPath, JSON.stringify({ ...current, ...fields }, null, 2));
+  } catch (err) {
+    console.warn(`⚠️ Could not write the AI review report: ${err.message}`);
+  }
 }
 
 export function buildUserMessage(pack) {
@@ -207,20 +246,29 @@ function loadLocalEnv() {
 const inActions = process.env.GITHUB_ACTIONS === 'true';
 const annotate = (level, message) => inActions && console.log(`::${level} title=AI review::${message.replace(/\r?\n/g, ' ')}`);
 
+// Facts about this run, written to the JSON report together with the result.
+const reportState = { model: null, filesReviewed: [], filesNotSentToAI: [], filesNotReviewed: [], diffCut: null };
+
+/** Record the outcome in the report and exit with the right code. */
+function finish(status, exitCode, extra = {}) {
+  writeReport({ ...reportState, status, ...extra, finishedAt: new Date().toISOString() });
+  process.exit(exitCode);
+}
+
 /**
  * What to do when the review cannot run (missing key, API down, unreadable answer).
  * "fail" blocks the PR, "warn" lets it pass with a warning. Default: fail in CI, warn on a developer machine.
  */
-function handleReviewError(message) {
+function handleReviewError(message, extra = {}) {
   const mode = (process.env.AI_REVIEW_ON_ERROR || (process.env.CI === 'true' ? 'fail' : 'warn')).toLowerCase();
   if (mode === 'warn') {
     console.warn(`⚠️ [AI Reviewer] ${message} The review did not run; passing because on-error is "warn".`);
     annotate('warning', `${message} The review did not run.`);
-    process.exit(0);
+    finish('error', 0, { error: message, onError: mode, ...extra });
   }
   console.error(`❌ [AI Reviewer] ${message} The review did not run, so the check fails (on-error is "fail").`);
   annotate('error', `${message} The review did not run.`);
-  process.exit(1);
+  finish('error', 1, { error: message, onError: mode, ...extra });
 }
 
 async function main() {
@@ -229,6 +277,8 @@ async function main() {
   const model = process.env.OPENROUTER_MODEL || DEFAULT_MODEL;
   const maxChars = Number(process.env.AI_REVIEW_MAX_CHARS) || DEFAULT_MAX_CHARS;
   const retries = Number(process.env.AI_REVIEW_RETRIES) || DEFAULT_RETRIES;
+  reportState.model = model;
+  writeReport({ startedAt: new Date().toISOString() });
 
   if (!apiKey) {
     handleReviewError('OPENROUTER_API_KEY is not set (pull requests from forks do not receive secrets).');
@@ -256,14 +306,18 @@ async function main() {
   const files = allFiles
     .filter(f => !isExcludedFile(f.path))
     .sort((a, b) => Number(/\.(md|txt|rst)$/i.test(a.path)) - Number(/\.(md|txt|rst)$/i.test(b.path)));
+  reportState.filesNotSentToAI = skipped;
 
   if (skipped.length) console.log(`ℹ️ Not sent to the AI (lockfiles, binaries, assets): ${skipped.join(', ')}`);
   if (!files.length) {
     console.log('✅ No reviewable code changes (only lockfiles, binaries or assets, or no changes).');
-    process.exit(0);
+    finish('no_changes', 0);
   }
 
   const pack = packFiles(files, maxChars);
+  reportState.filesReviewed = pack.included;
+  reportState.filesNotReviewed = pack.omitted;
+  reportState.diffCut = pack.cutFile;
   if (pack.cutFile || pack.omitted.length) {
     const message = `Diff is larger than ${maxChars} characters, so part of it was not reviewed.` +
       (pack.cutFile ? ` Cut part way: ${pack.cutFile}.` : '') +
@@ -282,19 +336,20 @@ async function main() {
 
   const verdict = parseVerdict(reviewText);
   if (verdict === 'violations') {
+    const details = reviewText.replace(/[*_`]*VIOLATIONS_FOUND:?[*_`]*/i, '').trim();
     console.error('\n❌ [AI Reviewer] Critical violations found:');
-    console.error(reviewText.replace(/[*_`]*VIOLATIONS_FOUND:?[*_`]*/i, '').trim());
+    console.error(details);
     console.error('\nPlease fix these issues before committing, or bypass with `git commit --no-verify` if they are false positives.\n');
     annotate('error', 'Critical violations found. See the job log for details.');
-    process.exit(1);
+    finish('violations', 1, { findings: parseFindings(details), rawAnswer: reviewText });
   }
   if (verdict === 'unknown') {
     console.error(reviewText);
-    handleReviewError('The model answered without "VIOLATIONS_FOUND:" or "ALL_CLEAR".');
+    handleReviewError('The model answered without "VIOLATIONS_FOUND:" or "ALL_CLEAR".', { rawAnswer: reviewText });
   }
 
   console.log('✅ [AI Reviewer] Code check passed successfully.');
-  process.exit(0);
+  finish('pass', 0, { findings: [] });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
