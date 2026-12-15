@@ -33,6 +33,13 @@ inputs:
     required: false
     default: 'warn'
 
+  on-error:
+    description: >-
+      What to do when the AI review cannot run (missing API key, OpenRouter down or rate limited after retries,
+      unreadable answer). 'fail' blocks the pull request, 'warn' lets it pass with a warning.
+    required: false
+    default: 'fail'
+
 # -------------------------------------------------------------------
 # Execution Engine: Defines how the action runs
 # -------------------------------------------------------------------
@@ -88,6 +95,7 @@ runs:
       env:
         OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
         OPENROUTER_MODEL: ${{ inputs.openrouter-model }}
+        AI_REVIEW_ON_ERROR: ${{ inputs.on-error }}
       run: |
         # Fetch the base branch from remote to enable git diff comparison
         git fetch origin ${{ inputs.base-ref }}:${{ inputs.base-ref }}
