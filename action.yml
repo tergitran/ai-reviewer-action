@@ -1,14 +1,32 @@
 name: 'Security & AI Code Review'
-description: 'Secret scanning (Gitleaks), dependency vulnerability check (OSV-Scanner), API route inventory, AI-powered PR code review via OpenRouter, and a JSON security report'
+description: 'Secret scanning (Gitleaks), dependency vulnerability check (OSV-Scanner), API route inventory, AI-powered PR code review (Claude API or OpenRouter), and a JSON security report'
 author: 'Your Organization or Name'
 
 # -------------------------------------------------------------------
 # Action Inputs: Parameters passed by the caller repository
 # -------------------------------------------------------------------
 inputs:
+  ai-provider:
+    description: >-
+      Which AI service reviews the code: 'anthropic' (Claude API), 'openrouter', or 'auto'.
+      'auto' uses the Claude API when anthropic-api-key is set, otherwise OpenRouter.
+    required: false
+    default: 'auto'
+
+  anthropic-api-key:
+    description: 'Claude API key (Anthropic) for the AI code review'
+    required: false
+    default: ''
+
+  anthropic-model:
+    description: 'Claude model to use with the Claude API'
+    required: false
+    default: 'claude-sonnet-5-5'
+
   openrouter-api-key:
-    description: 'OpenRouter API secret key for LLM code review'
-    required: true
+    description: 'OpenRouter API key for the AI code review'
+    required: false
+    default: ''
 
   openrouter-model:
     description: 'AI model to use on OpenRouter'
@@ -35,7 +53,7 @@ inputs:
 
   on-error:
     description: >-
-      What to do when the AI review cannot run (missing API key, OpenRouter down or rate limited after retries,
+      What to do when the AI review cannot run (missing API key, AI service down or rate limited after retries,
       unreadable answer). 'fail' blocks the pull request, 'warn' lets it pass with a warning.
     required: false
     default: 'fail'
@@ -80,7 +98,7 @@ runs:
     - name: Set up Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: 18
+        node-version: 20
 
     # Step 2: Scan for leaked credentials and API tokens (--redact: secret values are never printed)
     - name: Gitleaks Scan
@@ -148,11 +166,18 @@ runs:
       if: ${{ !cancelled() && steps.gitleaks.outcome == 'success' }}
       shell: bash # Required for composite action run steps
       env:
+        AI_PROVIDER: ${{ inputs.ai-provider }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        ANTHROPIC_MODEL: ${{ inputs.anthropic-model }}
         OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
         OPENROUTER_MODEL: ${{ inputs.openrouter-model }}
         AI_REVIEW_ON_ERROR: ${{ inputs.on-error }}
       run: |
         export AI_REVIEW_REPORT="$RUNNER_TEMP/security-report/ai-review.json"
+        # The Claude API is called through the official SDK: install it only when it is used
+        if [ "$AI_PROVIDER" = "anthropic" ] || { [ "$AI_PROVIDER" = "auto" ] && [ -n "$ANTHROPIC_API_KEY" ]; }; then
+          npm ci --omit=dev --no-audit --no-fund --prefix "${{ github.action_path }}"
+        fi
         # Fetch the base branch from remote to enable git diff comparison
         git fetch origin ${{ inputs.base-ref }}:${{ inputs.base-ref }}
 

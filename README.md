@@ -7,7 +7,7 @@ Security checks for pull requests, in one GitHub Action:
 | Secrets | Gitleaks (`--redact`, values never printed) | Yes |
 | Dependencies | OSV-Scanner on lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `composer.lock`) | Only with `dependency-check: block` |
 | API inventory | Static scan of routes (Express, Next.js, Laravel, plain Node.js http) and OpenAPI specs | No (information only) |
-| AI review | OpenRouter model reviews the diff (skipped when Gitleaks finds a secret, so the secret is not sent) | Yes |
+| AI review | A Claude model (Claude API) or an OpenRouter model reviews the diff (skipped when Gitleaks finds a secret, so the secret is not sent) | Yes |
 | Report | `security-report.json` + summary on the job page + workflow artifact | No |
 
 ## Usage
@@ -29,15 +29,37 @@ jobs:
           fetch-depth: 0
       - uses: tergitran/ai-reviewer-action@v1
         with:
-          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
+
+### Choosing the AI provider
+
+The review runs on the Claude API or on OpenRouter. Pass the key of the provider you use; `ai-provider: auto`
+(the default) picks the Claude API when `anthropic-api-key` is set, otherwise OpenRouter. To keep both keys and
+switch, set `ai-provider` explicitly, for example from a repository or organization variable:
+
+```yaml
+      - uses: tergitran/ai-reviewer-action@v1
+        with:
+          ai-provider: ${{ vars.AI_PROVIDER || 'anthropic' }}   # 'anthropic' or 'openrouter'
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          openrouter-model: ${{ vars.OPENROUTER_MODEL || 'deepseek/deepseek-chat' }}
+```
+
+With the Claude API the action calls the official `@anthropic-ai/sdk` and requests the server-side refusal
+fallback (`fallbacks: "default"`), so a request that one model declines can be answered by another.
+The model that answered and the token counts are written to `ai-review.json` (`usage`).
 
 ## Inputs
 
 | Input | Default | Description |
 |---|---|---|
-| `openrouter-api-key` | (required) | OpenRouter API key |
-| `openrouter-model` | `deepseek/deepseek-chat` | Model used for the AI review |
+| `ai-provider` | `auto` | `anthropic`, `openrouter` or `auto` (Claude API when `anthropic-api-key` is set) |
+| `anthropic-api-key` | `''` | Claude API key |
+| `anthropic-model` | `claude-sonnet-5-5` | Claude model for the AI review |
+| `openrouter-api-key` | `''` | OpenRouter API key |
+| `openrouter-model` | `deepseek/deepseek-chat` | OpenRouter model for the AI review |
 | `base-ref` | `github.base_ref` | Branch to compare against |
 | `gitleaks-license` | `''` | Gitleaks license (GitHub organizations only) |
 | `dependency-check` | `warn` | `warn`, `block` or `off` |
@@ -47,6 +69,17 @@ jobs:
 | `report-retention-days` | `90` | Days to keep the report artifact |
 
 Outputs: `result` (`pass`, `warn` or `fail`) and `report-path` (path of `security-report.json` on the runner).
+
+## Running the review script locally
+
+`ai-review.mjs` reads the same settings from environment variables (or a `.env` file in the current folder):
+`AI_PROVIDER` (`anthropic`, `openrouter`, `auto`), `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `OPENROUTER_API_KEY`,
+`OPENROUTER_MODEL`. The Claude API needs the SDK: run `npm ci --omit=dev` in this folder once.
+
+```bash
+node ai-review.mjs origin/main                          # auto: Claude API if ANTHROPIC_API_KEY is set
+AI_PROVIDER=openrouter node ai-review.mjs origin/main   # force OpenRouter
+```
 
 ## Security report
 

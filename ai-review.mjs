@@ -7,7 +7,9 @@ import { pathToFileURL } from 'url';
 // -------------------------------------------------------------------
 // Settings
 // -------------------------------------------------------------------
-const DEFAULT_MODEL = 'deepseek/deepseek-chat';
+const DEFAULT_MODEL = 'deepseek/deepseek-chat'; // OpenRouter
+const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-5-5'; // Claude API
+const ANTHROPIC_MAX_TOKENS = 16000; // Room for the model's thinking plus the answer
 const DEFAULT_MAX_CHARS = 40000; // Token guard: limit the diff sent to the model to control API costs
 const DEFAULT_RETRIES = 3; // Total attempts for rate limits (429), server errors (5xx), timeouts and network errors
 const REQUEST_TIMEOUT_MS = 180000; // Per attempt, including reading the answer. Override: AI_REVIEW_TIMEOUT_SECONDS
@@ -163,8 +165,55 @@ export function buildUserMessage(pack) {
   return `${notes.length ? notes.join('\n') + '\n\n' : ''}BEGIN DIFF\n${pack.text}END DIFF`;
 }
 
+/**
+ * Pick the AI provider. AI_PROVIDER is "anthropic", "openrouter" or "auto" (default).
+ * "auto" uses the Claude API when ANTHROPIC_API_KEY is set, otherwise OpenRouter.
+ */
+export function resolveProvider(env = process.env) {
+  const choice = (env.AI_PROVIDER || 'auto').trim().toLowerCase();
+  if (choice === 'anthropic' || choice === 'openrouter') return choice;
+  if (choice !== 'auto') throw new Error(`AI_PROVIDER must be "anthropic", "openrouter" or "auto", not "${env.AI_PROVIDER}".`);
+  return env.ANTHROPIC_API_KEY ? 'anthropic' : 'openrouter';
+}
+
+/** Key, model and display name for the chosen provider. */
+export function providerSettings(provider, env = process.env) {
+  if (provider === 'anthropic') {
+    return { name: 'Claude API', keyName: 'ANTHROPIC_API_KEY', apiKey: env.ANTHROPIC_API_KEY, model: env.ANTHROPIC_MODEL || DEFAULT_ANTHROPIC_MODEL };
+  }
+  return { name: 'OpenRouter', keyName: 'OPENROUTER_API_KEY', apiKey: env.OPENROUTER_API_KEY, model: env.OPENROUTER_MODEL || DEFAULT_MODEL };
+}
+
+/**
+ * Call the Claude API through the official SDK. The SDK retries rate limits (429), server errors,
+ * timeouts and network errors itself. "fallbacks: default" lets the API rerun a request on another
+ * model when the requested model declines it for policy reasons (security code can look like attack code).
+ */
+export async function requestReviewAnthropic({ apiKey, model, userMessage, retries = DEFAULT_RETRIES, timeoutMs = REQUEST_TIMEOUT_MS, client, onUsage = () => {} }) {
+  if (!client) {
+    const { default: Anthropic } = await import('@anthropic-ai/sdk');
+    client = new Anthropic({ apiKey, timeout: timeoutMs, maxRetries: Math.max(0, retries - 1) });
+  }
+  const response = await client.beta.messages.create({
+    model,
+    max_tokens: ANTHROPIC_MAX_TOKENS,
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+    system: SYSTEM_PROMPT,
+    messages: [{ role: 'user', content: userMessage }],
+  });
+  onUsage({ servedBy: response.model, inputTokens: response.usage?.input_tokens ?? null, outputTokens: response.usage?.output_tokens ?? null });
+  if (response.stop_reason === 'refusal') {
+    const category = response.stop_details?.category;
+    throw new Error(`Claude declined to review this change${category ? ` (category: ${category})` : ''}`);
+  }
+  const reviewText = response.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim();
+  if (!reviewText) throw new Error(`Claude returned no answer (stop reason: ${response.stop_reason})`);
+  return reviewText;
+}
+
 /** Call OpenRouter, retrying rate limits, server errors, timeouts, network errors and empty answers. */
-export async function requestReview({ apiKey, model, userMessage, retries = DEFAULT_RETRIES, fetchImpl = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)), log = console.log, timeoutMs = REQUEST_TIMEOUT_MS }) {
+export async function requestReview({ apiKey, model, userMessage, retries = DEFAULT_RETRIES, fetchImpl = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)), log = console.log, timeoutMs = REQUEST_TIMEOUT_MS, onUsage = () => {} }) {
   let lastError;
   for (let attempt = 1; attempt <= retries; attempt++) {
     // One deadline for the whole attempt, including reading the answer: a server that sends headers
@@ -214,6 +263,7 @@ export async function requestReview({ apiKey, model, userMessage, retries = DEFA
       const data = await Promise.race([deadline, response.json()]);
       if (data.error) throw Object.assign(new Error(`OpenRouter error: ${data.error.message || JSON.stringify(data.error)}`), { final: true });
       const reviewText = data.choices?.[0]?.message?.content || '';
+      if (data.usage) onUsage({ servedBy: data.model || model, inputTokens: data.usage.prompt_tokens ?? null, outputTokens: data.usage.completion_tokens ?? null });
       if (!reviewText.trim()) {
         lastError = new Error('OpenRouter returned an empty answer');
         if (attempt < retries) {
@@ -260,7 +310,7 @@ const inActions = process.env.GITHUB_ACTIONS === 'true';
 const annotate = (level, message) => inActions && console.log(`::${level} title=AI review::${message.replace(/\r?\n/g, ' ')}`);
 
 // Facts about this run, written to the JSON report together with the result.
-const reportState = { model: null, filesReviewed: [], filesNotSentToAI: [], filesNotReviewed: [], diffCut: null };
+const reportState = { provider: null, model: null, usage: null, filesReviewed: [], filesNotSentToAI: [], filesNotReviewed: [], diffCut: null };
 
 /** Record the outcome in the report and exit with the right code. */
 function finish(status, exitCode, extra = {}) {
@@ -286,16 +336,22 @@ function handleReviewError(message, extra = {}) {
 
 async function main() {
   loadLocalEnv();
-  const apiKey = process.env.OPENROUTER_API_KEY;
-  const model = process.env.OPENROUTER_MODEL || DEFAULT_MODEL;
+  let provider;
+  try {
+    provider = resolveProvider();
+  } catch (err) {
+    handleReviewError(err.message);
+  }
+  const { name: providerName, keyName, apiKey, model } = providerSettings(provider);
   const maxChars = Number(process.env.AI_REVIEW_MAX_CHARS) || DEFAULT_MAX_CHARS;
   const retries = Number(process.env.AI_REVIEW_RETRIES) || DEFAULT_RETRIES;
   const timeoutMs = (Number(process.env.AI_REVIEW_TIMEOUT_SECONDS) || REQUEST_TIMEOUT_MS / 1000) * 1000;
+  reportState.provider = provider;
   reportState.model = model;
   writeReport({ startedAt: new Date().toISOString() });
 
   if (!apiKey) {
-    handleReviewError('OPENROUTER_API_KEY is not set (pull requests from forks do not receive secrets).');
+    handleReviewError(`${keyName} is not set (pull requests from forks do not receive secrets).`);
   }
 
   // Determine if base ref is passed (e.g. for CI environment: node ai-review.mjs origin/main)
@@ -340,12 +396,14 @@ async function main() {
     annotate('warning', message);
   }
 
-  console.log(`🤖 Requesting code review from OpenRouter (${model}) for ${pack.included.length + (pack.cutFile ? 1 : 0)} file(s)...`);
+  console.log(`🤖 Requesting code review from ${providerName} (${model}) for ${pack.included.length + (pack.cutFile ? 1 : 0)} file(s)...`);
   let reviewText;
   try {
-    reviewText = await requestReview({ apiKey, model, userMessage: buildUserMessage(pack), retries, timeoutMs });
+    const request = provider === 'anthropic' ? requestReviewAnthropic : requestReview;
+    const onUsage = usage => { reportState.usage = usage; };
+    reviewText = await request({ apiKey, model, userMessage: buildUserMessage(pack), retries, timeoutMs, onUsage });
   } catch (error) {
-    handleReviewError(`Could not get a review from OpenRouter: ${error.message}.`);
+    handleReviewError(`Could not get a review from ${providerName}: ${error.message.replace(/\.$/, '')}.`);
   }
 
   const verdict = parseVerdict(reviewText);

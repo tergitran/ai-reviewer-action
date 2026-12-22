@@ -1,0 +1,13 @@
+{
+  "name": "ai-reviewer-action",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Security checks for pull requests: Gitleaks, OSV-Scanner, API inventory and AI code review",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.21.0"
+  }
+}

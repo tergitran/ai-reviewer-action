@@ -1,7 +1,7 @@
 // Run with: node --test test/ai-review.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { splitDiffByFile, isExcludedFile, packFiles, parseVerdict, buildUserMessage, requestReview } from '../ai-review.mjs';
+import { splitDiffByFile, isExcludedFile, packFiles, parseVerdict, buildUserMessage, requestReview, resolveProvider, providerSettings, requestReviewAnthropic } from '../ai-review.mjs';
 
 const fileDiff = (p, body) => `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n@@ -1 +1 @@\n${body}\n`;
 
@@ -110,4 +110,50 @@ test('an answer that starts but never finishes is cut off by the deadline and re
   );
   assert.equal(calls, 2);
   assert.ok(Date.now() - started < 2000);
+});
+
+test('provider: auto picks the Claude API only when its key is set; explicit choice wins', () => {
+  assert.equal(resolveProvider({}), 'openrouter');
+  assert.equal(resolveProvider({ OPENROUTER_API_KEY: 'x' }), 'openrouter');
+  assert.equal(resolveProvider({ ANTHROPIC_API_KEY: 'x', OPENROUTER_API_KEY: 'y' }), 'anthropic');
+  assert.equal(resolveProvider({ AI_PROVIDER: 'OpenRouter', ANTHROPIC_API_KEY: 'x' }), 'openrouter');
+  assert.equal(resolveProvider({ AI_PROVIDER: 'anthropic' }), 'anthropic');
+  assert.throws(() => resolveProvider({ AI_PROVIDER: 'gemini' }), /AI_PROVIDER must be/);
+  assert.equal(providerSettings('anthropic', {}).model, 'claude-sonnet-5-5');
+  assert.equal(providerSettings('anthropic', { ANTHROPIC_MODEL: 'claude-opus-5-5' }).model, 'claude-opus-5-5');
+  assert.equal(providerSettings('openrouter', {}).keyName, 'OPENROUTER_API_KEY');
+});
+
+function fakeClaude(response) {
+  const calls = [];
+  return { calls, beta: { messages: { create: async params => { calls.push(params); return response; } } } };
+}
+
+test('Claude API: text blocks are joined, thinking is ignored, usage is reported', async () => {
+  const client = fakeClaude({
+    model: 'claude-sonnet-5-5', stop_reason: 'end_turn', usage: { input_tokens: 1200, output_tokens: 340 },
+    content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: 'VIOLATIONS_FOUND:\n- a.js:3 - [Injection] SQL built from input' }],
+  });
+  let usage;
+  const text = await requestReviewAnthropic({ model: 'claude-sonnet-5-5', userMessage: 'diff', client, onUsage: u => { usage = u; } });
+  assert.match(text, /^VIOLATIONS_FOUND:/);
+  assert.deepEqual(usage, { servedBy: 'claude-sonnet-5-5', inputTokens: 1200, outputTokens: 340 });
+  const params = client.calls[0];
+  assert.equal(params.fallbacks, 'default');
+  assert.deepEqual(params.betas, ['server-side-fallback-2026-07-01']);
+  assert.match(params.system, /senior security engineer/);
+  assert.equal(params.temperature, undefined);
+});
+
+test('Claude API: a refusal fails the review instead of passing', async () => {
+  const client = fakeClaude({
+    model: 'claude-sonnet-5-5', stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'cyber' },
+    usage: { input_tokens: 10, output_tokens: 0 }, content: [],
+  });
+  await assert.rejects(requestReviewAnthropic({ model: 'm', userMessage: 'diff', client }), /declined.*cyber/);
+});
+
+test('Claude API: an empty answer fails', async () => {
+  const client = fakeClaude({ model: 'm', stop_reason: 'max_tokens', usage: {}, content: [{ type: 'thinking', thinking: '' }] });
+  await assert.rejects(requestReviewAnthropic({ model: 'm', userMessage: 'diff', client }), /no answer \(stop reason: max_tokens\)/);
 });
