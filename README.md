@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: tergitran/ai-reviewer-action@v1
+      - uses: tergitran/ai-reviewer-action@v2
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           anthropic-model: ${{ vars.ANTHROPIC_MODEL }}   # optional, empty = claude-sonnet-5-5
@@ -39,7 +39,7 @@ The review uses `claude-sonnet-5-5` by default. To change the model without a co
 organization variable `ANTHROPIC_MODEL` (Settings > Secrets and variables > Actions > Variables) and pass it:
 
 ```yaml
-      - uses: tergitran/ai-reviewer-action@v1
+      - uses: tergitran/ai-reviewer-action@v2
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           anthropic-model: ${{ vars.ANTHROPIC_MODEL }}
@@ -108,7 +108,7 @@ Artifacts are visible only to people with read access to the repository and are 
   "pullRequest": { "number": 17, "title": "...", "url": "...", "author": "github-login" },
   "baseRef": "main", "baseSha": "...", "headRef": "feature-x", "headSha": "...",
   "runId": "...", "runAttempt": "1", "runUrl": "https://github.com/OWNER/REPO/actions/runs/...",
-  "actionRef": "v1",
+  "actionRef": "v2",
   "checks": {
     "secrets": {                                  // pass | fail | error | skipped
       "status": "fail",
