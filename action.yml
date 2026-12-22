@@ -1,37 +1,21 @@
 name: 'Security & AI Code Review'
-description: 'Secret scanning (Gitleaks), dependency vulnerability check (OSV-Scanner), API route inventory, AI-powered PR code review (Claude API or OpenRouter), and a JSON security report'
+description: 'Secret scanning (Gitleaks), dependency vulnerability check (OSV-Scanner), API route inventory, AI-powered PR code review (Claude API), and a JSON security report'
 author: 'Your Organization or Name'
 
 # -------------------------------------------------------------------
 # Action Inputs: Parameters passed by the caller repository
 # -------------------------------------------------------------------
 inputs:
-  ai-provider:
-    description: >-
-      Which AI service reviews the code: 'anthropic' (Claude API), 'openrouter', or 'auto'.
-      'auto' uses the Claude API when anthropic-api-key is set, otherwise OpenRouter.
-    required: false
-    default: 'auto'
-
   anthropic-api-key:
     description: 'Claude API key (Anthropic) for the AI code review'
-    required: false
-    default: ''
+    required: true
 
   anthropic-model:
-    description: 'Claude model to use with the Claude API'
+    description: >-
+      Claude model for the AI review. An empty value uses the default, so a caller can pass
+      vars.ANTHROPIC_MODEL (repository or organization variable) and leave the variable unset.
     required: false
     default: 'claude-sonnet-5-5'
-
-  openrouter-api-key:
-    description: 'OpenRouter API key for the AI code review'
-    required: false
-    default: ''
-
-  openrouter-model:
-    description: 'AI model to use on OpenRouter'
-    required: false
-    default: 'deepseek/deepseek-chat'
 
   base-ref:
     description: 'Target branch to compare git diff against (e.g., main, staging)'
@@ -160,24 +144,19 @@ runs:
         fi
 
     # Step 5: Fetch target base branch and trigger AI review script.
-    # Skipped when Gitleaks fails, so a leaked secret is not sent to the AI provider.
+    # Skipped when Gitleaks fails, so a leaked secret is not sent to the Claude API.
     - name: Run AI Review
       id: ai
       if: ${{ !cancelled() && steps.gitleaks.outcome == 'success' }}
       shell: bash # Required for composite action run steps
       env:
-        AI_PROVIDER: ${{ inputs.ai-provider }}
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
         ANTHROPIC_MODEL: ${{ inputs.anthropic-model }}
-        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
-        OPENROUTER_MODEL: ${{ inputs.openrouter-model }}
         AI_REVIEW_ON_ERROR: ${{ inputs.on-error }}
       run: |
         export AI_REVIEW_REPORT="$RUNNER_TEMP/security-report/ai-review.json"
-        # The Claude API is called through the official SDK: install it only when it is used
-        if [ "$AI_PROVIDER" = "anthropic" ] || { [ "$AI_PROVIDER" = "auto" ] && [ -n "$ANTHROPIC_API_KEY" ]; }; then
-          npm ci --omit=dev --no-audit --no-fund --prefix "${{ github.action_path }}"
-        fi
+        # The Claude API is called through the official SDK
+        npm ci --omit=dev --no-audit --no-fund --prefix "${{ github.action_path }}"
         # Fetch the base branch from remote to enable git diff comparison
         git fetch origin ${{ inputs.base-ref }}:${{ inputs.base-ref }}
 

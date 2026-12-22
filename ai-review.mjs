@@ -7,8 +7,7 @@ import { pathToFileURL } from 'url';
 // -------------------------------------------------------------------
 // Settings
 // -------------------------------------------------------------------
-const DEFAULT_MODEL = 'deepseek/deepseek-chat'; // OpenRouter
-const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-5-5'; // Claude API
+const DEFAULT_MODEL = 'claude-sonnet-5-5'; // Claude API. Override: ANTHROPIC_MODEL
 const ANTHROPIC_MAX_TOKENS = 16000; // Room for the model's thinking plus the answer
 const DEFAULT_MAX_CHARS = 40000; // Token guard: limit the diff sent to the model to control API costs
 const DEFAULT_RETRIES = 3; // Total attempts for rate limits (429), server errors (5xx), timeouts and network errors
@@ -165,23 +164,9 @@ export function buildUserMessage(pack) {
   return `${notes.length ? notes.join('\n') + '\n\n' : ''}BEGIN DIFF\n${pack.text}END DIFF`;
 }
 
-/**
- * Pick the AI provider. AI_PROVIDER is "anthropic", "openrouter" or "auto" (default).
- * "auto" uses the Claude API when ANTHROPIC_API_KEY is set, otherwise OpenRouter.
- */
-export function resolveProvider(env = process.env) {
-  const choice = (env.AI_PROVIDER || 'auto').trim().toLowerCase();
-  if (choice === 'anthropic' || choice === 'openrouter') return choice;
-  if (choice !== 'auto') throw new Error(`AI_PROVIDER must be "anthropic", "openrouter" or "auto", not "${env.AI_PROVIDER}".`);
-  return env.ANTHROPIC_API_KEY ? 'anthropic' : 'openrouter';
-}
-
-/** Key, model and display name for the chosen provider. */
-export function providerSettings(provider, env = process.env) {
-  if (provider === 'anthropic') {
-    return { name: 'Claude API', keyName: 'ANTHROPIC_API_KEY', apiKey: env.ANTHROPIC_API_KEY, model: env.ANTHROPIC_MODEL || DEFAULT_ANTHROPIC_MODEL };
-  }
-  return { name: 'OpenRouter', keyName: 'OPENROUTER_API_KEY', apiKey: env.OPENROUTER_API_KEY, model: env.OPENROUTER_MODEL || DEFAULT_MODEL };
+/** API key and model for the Claude API. An empty or blank ANTHROPIC_MODEL falls back to the default. */
+export function reviewSettings(env = process.env) {
+  return { apiKey: env.ANTHROPIC_API_KEY, model: (env.ANTHROPIC_MODEL || '').trim() || DEFAULT_MODEL };
 }
 
 /**
@@ -189,7 +174,7 @@ export function providerSettings(provider, env = process.env) {
  * timeouts and network errors itself. "fallbacks: default" lets the API rerun a request on another
  * model when the requested model declines it for policy reasons (security code can look like attack code).
  */
-export async function requestReviewAnthropic({ apiKey, model, userMessage, retries = DEFAULT_RETRIES, timeoutMs = REQUEST_TIMEOUT_MS, client, onUsage = () => {} }) {
+export async function requestReview({ apiKey, model, userMessage, retries = DEFAULT_RETRIES, timeoutMs = REQUEST_TIMEOUT_MS, client, onUsage = () => {} }) {
   if (!client) {
     const { default: Anthropic } = await import('@anthropic-ai/sdk');
     client = new Anthropic({ apiKey, timeout: timeoutMs, maxRetries: Math.max(0, retries - 1) });
@@ -210,82 +195,6 @@ export async function requestReviewAnthropic({ apiKey, model, userMessage, retri
   const reviewText = response.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim();
   if (!reviewText) throw new Error(`Claude returned no answer (stop reason: ${response.stop_reason})`);
   return reviewText;
-}
-
-/** Call OpenRouter, retrying rate limits, server errors, timeouts, network errors and empty answers. */
-export async function requestReview({ apiKey, model, userMessage, retries = DEFAULT_RETRIES, fetchImpl = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)), log = console.log, timeoutMs = REQUEST_TIMEOUT_MS, onUsage = () => {} }) {
-  let lastError;
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    // One deadline for the whole attempt, including reading the answer: a server that sends headers
-    // and then stalls must not hang the job.
-    const controller = new AbortController();
-    let timer;
-    const deadline = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new Error(`no complete answer within ${Math.round(timeoutMs / 1000)}s`));
-      }, timeoutMs);
-    });
-    try {
-      const response = await Promise.race([deadline, fetchImpl('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-          'HTTP-Referer': 'https://nestlingnotes.com',
-          'X-Title': 'Nestling Notes Agent Reviewer',
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0,
-          messages: [
-            { role: 'system', content: SYSTEM_PROMPT },
-            { role: 'user', content: userMessage },
-          ],
-        }),
-        signal: controller.signal,
-      })]);
-
-      if (!response.ok) {
-        const retryable = response.status === 429 || response.status >= 500;
-        const error = new Error(`OpenRouter returned status ${response.status} ${response.statusText || ''}`.trim());
-        if (!retryable) throw Object.assign(error, { final: true });
-        lastError = error;
-        const retryAfter = Number(response.headers?.get?.('retry-after'));
-        const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 60000) : 10000 * attempt;
-        if (attempt < retries) {
-          log(`⚠️ ${error.message}. Retrying in ${Math.round(waitMs / 1000)}s (attempt ${attempt + 1} of ${retries})...`);
-          await sleep(waitMs);
-        }
-        continue;
-      }
-
-      const data = await Promise.race([deadline, response.json()]);
-      if (data.error) throw Object.assign(new Error(`OpenRouter error: ${data.error.message || JSON.stringify(data.error)}`), { final: true });
-      const reviewText = data.choices?.[0]?.message?.content || '';
-      if (data.usage) onUsage({ servedBy: data.model || model, inputTokens: data.usage.prompt_tokens ?? null, outputTokens: data.usage.completion_tokens ?? null });
-      if (!reviewText.trim()) {
-        lastError = new Error('OpenRouter returned an empty answer');
-        if (attempt < retries) {
-          log(`⚠️ ${lastError.message}. Retrying (attempt ${attempt + 1} of ${retries})...`);
-          await sleep(5000 * attempt);
-        }
-        continue;
-      }
-      return reviewText;
-    } catch (error) {
-      if (error.final) throw error;
-      lastError = error; // timeout or network error
-      if (attempt < retries) {
-        log(`⚠️ Request failed: ${error.message}. Retrying (attempt ${attempt + 1} of ${retries})...`);
-        await sleep(10000 * attempt);
-      }
-    } finally {
-      clearTimeout(timer);
-      deadline.catch(() => {}); // the deadline may reject after the attempt ended
-    }
-  }
-  throw lastError;
 }
 
 // -------------------------------------------------------------------
@@ -336,22 +245,16 @@ function handleReviewError(message, extra = {}) {
 
 async function main() {
   loadLocalEnv();
-  let provider;
-  try {
-    provider = resolveProvider();
-  } catch (err) {
-    handleReviewError(err.message);
-  }
-  const { name: providerName, keyName, apiKey, model } = providerSettings(provider);
+  const { apiKey, model } = reviewSettings();
   const maxChars = Number(process.env.AI_REVIEW_MAX_CHARS) || DEFAULT_MAX_CHARS;
   const retries = Number(process.env.AI_REVIEW_RETRIES) || DEFAULT_RETRIES;
   const timeoutMs = (Number(process.env.AI_REVIEW_TIMEOUT_SECONDS) || REQUEST_TIMEOUT_MS / 1000) * 1000;
-  reportState.provider = provider;
+  reportState.provider = 'anthropic';
   reportState.model = model;
   writeReport({ startedAt: new Date().toISOString() });
 
   if (!apiKey) {
-    handleReviewError(`${keyName} is not set (pull requests from forks do not receive secrets).`);
+    handleReviewError(`ANTHROPIC_API_KEY is not set (pull requests from forks do not receive secrets).`);
   }
 
   // Determine if base ref is passed (e.g. for CI environment: node ai-review.mjs origin/main)
@@ -396,14 +299,13 @@ async function main() {
     annotate('warning', message);
   }
 
-  console.log(`🤖 Requesting code review from ${providerName} (${model}) for ${pack.included.length + (pack.cutFile ? 1 : 0)} file(s)...`);
+  console.log(`🤖 Requesting code review from the Claude API (${model}) for ${pack.included.length + (pack.cutFile ? 1 : 0)} file(s)...`);
   let reviewText;
   try {
-    const request = provider === 'anthropic' ? requestReviewAnthropic : requestReview;
     const onUsage = usage => { reportState.usage = usage; };
-    reviewText = await request({ apiKey, model, userMessage: buildUserMessage(pack), retries, timeoutMs, onUsage });
+    reviewText = await requestReview({ apiKey, model, userMessage: buildUserMessage(pack), retries, timeoutMs, onUsage });
   } catch (error) {
-    handleReviewError(`Could not get a review from ${providerName}: ${error.message.replace(/\.$/, '')}.`);
+    handleReviewError(`Could not get a review from the Claude API: ${error.message.replace(/\.$/, '')}.`);
   }
 
   const verdict = parseVerdict(reviewText);

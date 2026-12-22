@@ -7,7 +7,7 @@ Security checks for pull requests, in one GitHub Action:
 | Secrets | Gitleaks (`--redact`, values never printed) | Yes |
 | Dependencies | OSV-Scanner on lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `composer.lock`) | Only with `dependency-check: block` |
 | API inventory | Static scan of routes (Express, Next.js, Laravel, plain Node.js http) and OpenAPI specs | No (information only) |
-| AI review | A Claude model (Claude API) or an OpenRouter model reviews the diff (skipped when Gitleaks finds a secret, so the secret is not sent) | Yes |
+| AI review | A Claude model (Claude API) reviews the diff (skipped when Gitleaks finds a secret, so the secret is not sent) | Yes |
 | Report | `security-report.json` + summary on the job page + workflow artifact | No |
 
 ## Usage
@@ -30,24 +30,25 @@ jobs:
       - uses: tergitran/ai-reviewer-action@v1
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          anthropic-model: ${{ vars.ANTHROPIC_MODEL }}   # optional, empty = claude-sonnet-5-5
 ```
 
-### Choosing the AI provider
+### Choosing the Claude model
 
-The review runs on the Claude API or on OpenRouter. Pass the key of the provider you use; `ai-provider: auto`
-(the default) picks the Claude API when `anthropic-api-key` is set, otherwise OpenRouter. To keep both keys and
-switch, set `ai-provider` explicitly, for example from a repository or organization variable:
+The review uses `claude-sonnet-5-5` by default. To change the model without a commit, set a repository or
+organization variable `ANTHROPIC_MODEL` (Settings > Secrets and variables > Actions > Variables) and pass it:
 
 ```yaml
       - uses: tergitran/ai-reviewer-action@v1
         with:
-          ai-provider: ${{ vars.AI_PROVIDER || 'anthropic' }}   # 'anthropic' or 'openrouter'
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
-          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
-          openrouter-model: ${{ vars.OPENROUTER_MODEL || 'deepseek/deepseek-chat' }}
+          anthropic-model: ${{ vars.ANTHROPIC_MODEL }}
 ```
 
-With the Claude API the action calls the official `@anthropic-ai/sdk` and requests the server-side refusal
+When the variable is not set the value is empty and the default model is used. A repository variable overrides
+an organization variable of the same name. After changing the variable, re-run the job.
+
+The action calls the official `@anthropic-ai/sdk` and requests the server-side refusal
 fallback (`fallbacks: "default"`), so a request that one model declines can be answered by another.
 The model that answered and the token counts are written to `ai-review.json` (`usage`).
 
@@ -55,11 +56,8 @@ The model that answered and the token counts are written to `ai-review.json` (`u
 
 | Input | Default | Description |
 |---|---|---|
-| `ai-provider` | `auto` | `anthropic`, `openrouter` or `auto` (Claude API when `anthropic-api-key` is set) |
-| `anthropic-api-key` | `''` | Claude API key |
-| `anthropic-model` | `claude-sonnet-5-5` | Claude model for the AI review |
-| `openrouter-api-key` | `''` | OpenRouter API key |
-| `openrouter-model` | `deepseek/deepseek-chat` | OpenRouter model for the AI review |
+| `anthropic-api-key` | (required) | Claude API key |
+| `anthropic-model` | `claude-sonnet-5-5` | Claude model for the AI review (empty = default) |
 | `base-ref` | `github.base_ref` | Branch to compare against |
 | `gitleaks-license` | `''` | Gitleaks license (GitHub organizations only) |
 | `dependency-check` | `warn` | `warn`, `block` or `off` |
@@ -73,12 +71,11 @@ Outputs: `result` (`pass`, `warn` or `fail`) and `report-path` (path of `securit
 ## Running the review script locally
 
 `ai-review.mjs` reads the same settings from environment variables (or a `.env` file in the current folder):
-`AI_PROVIDER` (`anthropic`, `openrouter`, `auto`), `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `OPENROUTER_API_KEY`,
-`OPENROUTER_MODEL`. The Claude API needs the SDK: run `npm ci --omit=dev` in this folder once.
+`ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` (optional). It needs the SDK: run `npm ci --omit=dev` in this folder once.
 
 ```bash
-node ai-review.mjs origin/main                          # auto: Claude API if ANTHROPIC_API_KEY is set
-AI_PROVIDER=openrouter node ai-review.mjs origin/main   # force OpenRouter
+node ai-review.mjs origin/main
+ANTHROPIC_MODEL=claude-opus-5-5 node ai-review.mjs origin/main
 ```
 
 ## Security report
